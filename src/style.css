@@ -1,0 +1,6 @@
+/* 移除任何像 @import 'tailwindcss' 的寫法 */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* 下方可以放你自定義的 CSS */
