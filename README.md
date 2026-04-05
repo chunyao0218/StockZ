@@ -1,5 +1,57 @@
-# Vue 3 + Vite
+# StockZ - 個人資產管理系統 (V1.0.1)
 
-This template should help get you started developing with Vue 3 in Vite. The template uses Vue 3 `<script setup>` SFCs, check out the [script setup docs](https://v3.vuejs.org/api/sfc-script-setup.html#sfc-script-setup) to learn more.
+StockZ 是一款專為投資者設計的輕量化資產追蹤工具，支持台股、美股、加密貨幣及現金負債管理。透過即時 API 報價與 Firebase 雲端備份，讓你隨時隨地精確掌握淨資產變化。
 
-Learn more about IDE Support for Vue in the [Vue Docs Scaling up Guide](https://vuejs.org/guide/scaling-up/tooling.html#ide-support).
+## 🚀 核心功能
+
+* **多維度資產追蹤**：
+    * **證券類**：支持台股、美股，輸入代號即可自動抓取即時市價。
+    * **加密貨幣**：支持主流幣種報價。
+    * **現金與負債**：支持 TWD/USD 雙幣別紀錄。
+* **智能累加邏輯**：新增資產時，若名稱與類別相同，系統會自動加總數量並更新單價。
+* **即時行情同步**：
+    * **下拉重整**：物理感手勢觸發，即時更新全倉位市價。
+    * **即時匯率**：動態抓取 USDTWD 匯率。
+* **視覺化分析**：
+    * 動態圓餅圖：區分資產類別比例與個別持倉比例。
+    * 互動 Tooltip：點擊圖表區塊可查看具體金額與百分比。
+* **數據安全與備份**：
+    * **本地存儲**：使用 IndexedDB (Dexie) 確保離線可用。
+    * **雲端備份**：可開啟 Firebase 自動同步，連動 Google 帳號防止資料遺失。
+* **多語系支持**：繁體中文與英文介面一鍵切換。
+
+## 🛠 使用技術
+
+* **Frontend**: Vue 3 (Composition API)
+* **Styling**: Tailwind CSS
+* **Icons**: Lucide Vue Next
+* **Database**: Dexie.js (IndexedDB)
+* **Backend Support**: Firebase (Authentication & Firestore)
+* **API**: Axios (用於對接即時報價與匯率服務)
+* **Build Tool**: Vite
+
+## 📱 安裝與使用方式 (Add to Home Screen)
+
+本 App 採 PWA 概念開發，無需透過 App Store，只需透過網址即可安裝至手機：
+
+### iOS (Safari)
+1. 使用 Safari 瀏覽器打開專案網址。
+2. 點擊瀏覽器下方的「**分享**」圖示（正方形帶箭頭）。
+3. 滾動選單並選擇「**加入主畫面**」。
+4. 確認名稱後點擊「新增」，App 圖示即會出現在你的桌面。
+
+### Android (Chrome)
+1. 使用 Chrome 瀏覽器打開專案網址。
+2. 點擊右上角「**三個點**」選單。
+3. 選擇「**安裝應用程式**」或「**加入主畫面**」。
+
+## 💡 如何使用
+
+1.  **新增資產**：點擊下方中間的 `+` 號，選擇類別並輸入資訊。
+2.  **查看細節**：在清單頁面點擊分組標題可摺疊/展開，點擊資產可進行編輯。
+3.  **重整數據**：在清單最上方「向下拉」直到出現旋轉 Icon，系統將更新即時報價。
+4.  **切換視圖**：點擊右下角「錢包」圖示，可切換圓餅圖分析視圖。
+5.  **設定與備份**：點擊右上角「齒輪」，可設定語系及開啟「自動雲端備份」。
+
+---
+*Developed by  Chun-Yao Hsu*
