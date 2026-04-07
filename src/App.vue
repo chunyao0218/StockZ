@@ -13,8 +13,8 @@ import {
   onAuthStateChanged, signOut, doc, setDoc, getDoc 
 } from './firebase';
 
-// --- 1. 狀態定義 ---
-const version = "V1.0.2"; 
+// --- 1. 狀態與資料庫 ---
+const version = "V1.0.3"; 
 const lang = ref(localStorage.getItem('lang') || 'zh'); 
 const user = ref(null);
 const assets = ref([]);
@@ -42,14 +42,14 @@ const expandedGroups = ref(['TW', 'US', 'CRYPTO', 'CASH', 'LIABILITY']);
 const tooltip = ref(null);
 const mainScrollArea = ref(null);
 
-// 備份記憶
+// 自動雲端備份狀態記憶 (預設開啟)
 const autoSync = ref(localStorage.getItem('autoSync') === null ? true : localStorage.getItem('autoSync') === 'true');
 watch(autoSync, (newVal) => localStorage.setItem('autoSync', newVal.toString()));
 
 const db = new Dexie('StockzDB');
-db.version(950).stores({ assets: '++id, name, symbol, type, amount, price, currency, order' });
+db.version(1010).stores({ assets: '++id, name, symbol, type, amount, price, currency, order' });
 
-const form = ref({ name: '', symbol: '', type: 'TW', amount: null, price: 1, currency: 'TWD' });
+const form = ref({ name: '', symbol: '', type: 'TW', amount: null, price: null, currency: 'TWD' });
 
 const t = computed(() => ({
   zh: { 
@@ -57,7 +57,7 @@ const t = computed(() => ({
     lastUpdate: '更新於', selectPreset: '搜尋熱門標的...', modalAdd: '新增資產', modalEdit: '編輯資產',
     catTitle: '資產比例', holdTitle: '持倉明細', chartTotal: '總額', rateLabel: '即時匯率',
     expandAll: '全部展開', collapseAll: '全部收起', livePriceLabel: '當前市價參考', applyPrice: '套用價格',
-    labelName: '名稱', labelSymbol: '股票代號', labelAmount: '股數', labelQty: '數量', labelPrice: '金額',
+    labelName: '名稱', labelSymbol: '股票代碼', labelAmount: '股數', labelQty: '數量', labelPrice: '金額',
     settings: '設定', autoSyncTitle: '自動雲端備份', language: '顯示語言', appVer: '軟體版本',
     curPrice: '價格', unitShares: '股', unitQty: '個', unitCash: '金額',
     syncOn: '已開啟', syncOff: '已關閉',
@@ -69,16 +69,12 @@ const t = computed(() => ({
     catTitle: 'Categories', holdTitle: 'Holdings', chartTotal: 'Total', rateLabel: 'Rate',
     expandAll: 'Expand All', collapseAll: 'Collapse All', livePriceLabel: 'Live Price Hint', applyPrice: 'Apply',
     labelName: 'Name', labelSymbol: 'Symbol', labelAmount: 'Shares', labelPrice: 'Price',
-    settings: 'Settings', autoSyncTitle: 'Auto Cloud Backup', language: 'Language', appVer: 'App Version',
+    settings: 'Settings', autoSyncTitle: 'Auto Cloud Backup', language: 'Language', appVer: 'Version',
     curPrice: 'Price', unitShares: 'Shares', unitQty: 'Units', unitCash: 'Amt',
     syncOn: 'Enabled', syncOff: 'Disabled',
     types: { TW: 'TW Stocks', US: 'US Stocks', CRYPTO: 'Crypto', CASH: 'Cash', LIABILITY: 'Debt' } 
   }
 }[lang.value]));
-
-const toggleAllGroups = () => {
-  expandedGroups.value = expandedGroups.value.length > 0 ? [] : ['TW', 'US', 'CRYPTO', 'CASH', 'LIABILITY'];
-};
 
 // --- 2. 豐富的熱門標的 ---
 const presets = {
@@ -115,6 +111,7 @@ const presets = {
     { n: 'USDT', s: 'USDT' }, { n: 'USDC', s: 'USDC' }, { n: 'Dai', s: 'DAI' }, { n: 'Stacks', s: 'STX' }, { n: 'Cosmos', s: 'ATOM' }
   ]
 };
+
 const filteredPresets = computed(() => {
   const list = presets[form.value.type] || [];
   if (!presetSearchQuery.value) return list;
@@ -122,28 +119,117 @@ const filteredPresets = computed(() => {
   return list.filter(p => p.n.toLowerCase().includes(q) || p.s.toLowerCase().includes(q));
 });
 
-// --- 3. 核心計算 (語法修正) ---
-const formatValue = (val, decimals = null) => {
-  if (!showAmount.value) return '********';
-  const v = isNaN(val) ? 0 : Number(val);
-  const d = decimals !== null ? decimals : (displayCurr.value === 'TWD' ? 0 : 2);
-  return v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+// --- 2. 核心 API 抓取邏輯 (徹底解決上櫃失敗問題) ---
+const getLivePrice = async () => {
+  const symbol = form.value.symbol.toUpperCase().trim();
+  const type = form.value.type;
+  if (!symbol || !['TW', 'US', 'CRYPTO'].includes(type)) return;
+
+  isFetchingPrice.value = true;
+  currentPriceHint.value = 0; 
+  
+  try {
+    if (type === 'TW') {
+      const pureCode = symbol.split('.')[0];
+      let finalPrice = 0;
+
+      // 序列嘗試 1: 上市 (.TW)
+      const resTW = await axios.get(`/api/get-price?symbol=${pureCode}.TW`).catch(() => null);
+      if (resTW?.data?.price > 0) {
+        finalPrice = resTW.data.price;
+      } else {
+        // 序列嘗試 2: 上櫃 (.TWO)
+        const resTWO = await axios.get(`/api/get-price?symbol=${pureCode}.TWO`).catch(() => null);
+        if (resTWO?.data?.price > 0) finalPrice = resTWO.data.price;
+      }
+
+      if (finalPrice > 0) {
+        currentPriceHint.value = Number(finalPrice);
+        form.value.price = Number(finalPrice);
+      }
+    } else {
+      // 美股或加密
+      let ticker = symbol;
+      if (type === 'CRYPTO' && !ticker.includes('-USD')) ticker += '-USD';
+      const res = await axios.get(`/api/get-price?symbol=${ticker}`).catch(() => null);
+      if (res?.data?.price > 0) {
+        currentPriceHint.value = Number(res.data.price);
+        form.value.price = Number(res.data.price);
+      }
+    }
+  } catch (e) {
+    console.error("Fetch API error quieted");
+  } finally {
+    isFetchingPrice.value = false;
+  }
 };
 
+const applyPreset = async (p) => {
+  form.value.name = p.n; form.value.symbol = p.s;
+  showPresetMenu.value = false; presetSearchQuery.value = '';
+  await getLivePrice(); 
+};
+
+const openEditModal = (item) => {
+  editingId.value = item.id;
+  form.value = { ...item };
+  showModal.value = true;
+  if (item.symbol) getLivePrice(); // 編輯模式直接刷價格
+};
+
+// --- 3. 儲存與累加 ---
+const saveAsset = async () => {
+  if (!form.value.name) return;
+  const cleanAmount = Number(form.value.amount) || 0;
+  const cleanPrice = ['CASH','LIABILITY'].includes(form.value.type) ? 1 : (Number(form.value.price) || 0);
+  
+  if (editingId.value) {
+    await db.assets.update(editingId.value, { ...form.value, amount: cleanAmount, price: cleanPrice });
+  } else {
+    // 累加邏輯：名稱+類型+代號完全一致
+    const existing = await db.assets.where({ 
+      name: form.value.name, 
+      type: form.value.type,
+      symbol: form.value.symbol
+    }).first();
+
+    if (existing) {
+      await db.assets.update(existing.id, { 
+        amount: Number(existing.amount) + cleanAmount,
+        price: cleanPrice
+      });
+    } else {
+      const maxOrder = assets.value.length > 0 ? Math.max(...assets.value.map(a => a.order || 0)) : 0;
+      await db.assets.add({ ...form.value, amount: cleanAmount, price: cleanPrice, order: maxOrder + 1 });
+    }
+  }
+  assets.value = await db.assets.toArray();
+  await syncToCloud();
+  closeModal();
+};
+
+const closeModal = () => {
+  showModal.value = false; editingId.value = null; swipedId.value = null;
+  currentPriceHint.value = 0; presetSearchQuery.value = '';
+  form.value = { name: '', symbol: '', type: 'TW', amount: null, price: null, currency: 'TWD' };
+};
+
+// --- 4. 計算與圖表邏輯 (完整保留) ---
 const getAssetValues = (item) => {
   const amt = Number(item.amount) || 0;
   const price = Number(item.price) || 0;
   const rate = Number(usdToTwd.value) || 32.5;
   const isUsd = item.currency === 'USD' || item.type === 'US' || item.type === 'CRYPTO';
   const sign = item.type === 'LIABILITY' ? -1 : 1;
-  
-  let twdValue = 0;
-  if (['CASH', 'LIABILITY'].includes(item.type)) {
-    twdValue = isUsd ? (amt * rate) : amt;
-  } else {
-    twdValue = isUsd ? (amt * price * rate) : (amt * price);
-  }
-  return { twd: twdValue * sign, usd: (twdValue / rate) * sign, isUsdSource: isUsd };
+  let twdValue = (['CASH', 'LIABILITY'].includes(item.type)) ? (isUsd ? (amt * rate) : amt) : (isUsd ? (amt * price * rate) : (amt * price));
+  return { twd: twdValue * sign, usd: (twdValue / rate) * sign };
+};
+
+const formatValue = (val, decimals = null) => {
+  if (!showAmount.value) return '********';
+  const v = isNaN(val) ? 0 : Number(val);
+  const d = decimals !== null ? decimals : (displayCurr.value === 'TWD' ? 0 : 2);
+  return v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
 };
 
 const totalNetWorthTWD = computed(() => assets.value.reduce((s, i) => s + getAssetValues(i).twd, 0));
@@ -153,25 +239,39 @@ const groupedAssets = computed(() => {
   return ['TW', 'US', 'CRYPTO', 'CASH', 'LIABILITY'].map(type => {
     const list = sorted.filter(a => a.type === type);
     const sumTWD = list.reduce((s, i) => s + getAssetValues(i).twd, 0);
-    return { type, list, sum: displayCurr.value === 'TWD' ? sumTWD : sumTWD / usdToTwd.value };
+    return { type, label: t.value.types[type], list, sum: displayCurr.value === 'TWD' ? sumTWD : sumTWD / usdToTwd.value };
   }).filter(g => g.list.length > 0);
 });
 
-// --- 4. 排序與 API ---
-let sortableInstances = [];
+const getCoord = (p) => [Math.cos(2 * Math.PI * (p - 0.25)), Math.sin(2 * Math.PI * (p - 0.25))];
+const getSlices = (data) => {
+  if (!data || data.length === 0) return [];
+  const sorted = [...data].sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
+  const validData = sorted.filter(d => Math.abs(d.val) > 0);
+  const total = validData.reduce((s, i) => s + Math.abs(i.val), 0) || 1;
+  let curr = 0;
+  const colors = ['#06B6D4', '#6366F1', '#F59E0B', '#F43F5E', '#10B981', '#EC4899'];
+  return validData.map((item, idx) => {
+    const p = Math.abs(item.val) / total;
+    const s = { ...item, p, start: curr, color: colors[idx % colors.length] };
+    curr += p; return s;
+  });
+};
+
+const chartData1 = computed(() => {
+  const g = assets.value.reduce((acc, i) => { acc[i.type] = (acc[i.type] || 0) + Math.abs(getAssetValues(i).twd); return acc; }, {});
+  return getSlices(Object.keys(g).map(k => ({ label: t.value.types[k], val: g[k] })));
+});
+const chartData2 = computed(() => getSlices(assets.value.map(i => ({ label: i.name, val: Math.abs(getAssetValues(i).twd) }))));
+
+// --- 5. 初始化工具與同步 ---
 const initSortable = () => {
-  sortableInstances.forEach(i => i.destroy());
-  sortableInstances = [];
   nextTick(() => {
     const containers = document.querySelectorAll('.group-draggable-list');
     containers.forEach(el => {
-      const s = Sortable.create(el, {
-        group: el.dataset.type, animation: 300, handle: '.drag-handle',
-        delay: 150, delayOnTouchOnly: true, touchStartThreshold: 5,
-        ghostClass: 'sortable-ghost', chosenClass: 'sortable-chosen',
-        onStart: () => { if (navigator.vibrate) navigator.vibrate(12); isDragging.value = true; swipedId.value = null; },
+      Sortable.create(el, {
+        group: el.dataset.type, animation: 300, handle: '.drag-handle', delay: 150, delayOnTouchOnly: true,
         onEnd: async () => {
-          isDragging.value = false;
           const allRows = Array.from(document.querySelectorAll('.asset-item-row'));
           for (let i = 0; i < allRows.length; i++) {
             const id = Number(allRows[i].dataset.id);
@@ -181,29 +281,33 @@ const initSortable = () => {
           await syncToCloud();
         }
       });
-      sortableInstances.push(s);
     });
   });
 };
-
-watch([lang, viewMode], () => initSortable());
+watch([lang, viewMode], () => { if (viewMode.value === 'list') initSortable(); });
 
 const fetchAllPrices = async (isSilent = false) => {
   if (isRefreshing.value) return;
   if (!isSilent) isRefreshing.value = true;
   try {
-    const rateRes = await axios.get(`/api/get-price?symbol=USDTWD=X`);
-    if (rateRes.data?.price) { usdToTwd.value = Number(rateRes.data.price); localStorage.setItem('lastExRate', usdToTwd.value); }
+    const rateRes = await axios.get(`/api/get-price?symbol=USDTWD=X`).catch(() => null);
+    if (rateRes?.data?.price) { usdToTwd.value = Number(rateRes.data.price); localStorage.setItem('lastExRate', usdToTwd.value); }
+    
     const currentAssets = await db.assets.toArray();
     for (const i of currentAssets) {
       if (['TW','US','CRYPTO'].includes(i.type) && i.symbol) {
-        let q = i.symbol.toUpperCase().trim();
-        if (i.type==='TW' && !q.includes('.TW')) q += '.TW';
-        if (i.type==='CRYPTO' && !q.includes('-USD')) q += '-USD';
-        try {
-          const res = await axios.get(`/api/get-price?symbol=${q}`);
-          if (res.data?.price) await db.assets.update(i.id, { price: Number(res.data.price) });
-        } catch (e) {}
+        let ticker = i.symbol.toUpperCase().trim();
+        // 初始化時也要序列接力
+        if (i.type === 'TW') {
+          const pure = ticker.split('.')[0];
+          let res = await axios.get(`/api/get-price?symbol=${pure}.TW`).catch(() => null);
+          if (!res?.data?.price) res = await axios.get(`/api/get-price?symbol=${pure}.TWO`).catch(() => null);
+          if (res?.data?.price) await db.assets.update(i.id, { price: Number(res.data.price) });
+        } else {
+          const q = (i.type === 'CRYPTO' && !ticker.includes('-USD')) ? ticker + '-USD' : ticker;
+          const res = await axios.get(`/api/get-price?symbol=${q}`).catch(() => null);
+          if (res?.data?.price) await db.assets.update(i.id, { price: Number(res.data.price) });
+        }
       }
     }
     assets.value = await db.assets.toArray();
@@ -214,68 +318,7 @@ const fetchAllPrices = async (isSilent = false) => {
   } finally { isRefreshing.value = false; pullDistance.value = 0; }
 };
 
-const saveAsset = async () => {
-  if (!form.value.name) return;
-  const cleanAmount = Number(form.value.amount) || 0;
-  const cleanPrice = ['CASH','LIABILITY'].includes(form.value.type) ? 1 : Number(form.value.price);
-  if (editingId.value) {
-    await db.assets.update(editingId.value, { ...form.value, amount: cleanAmount, price: cleanPrice });
-  } else {
-    const maxOrder = assets.value.length > 0 ? Math.max(...assets.value.map(a => a.order || 0)) : 0;
-    await db.assets.add({ ...form.value, amount: cleanAmount, price: cleanPrice, order: maxOrder + 1 });
-  }
-  assets.value = await db.assets.toArray();
-  await syncToCloud();
-  closeModal();
-};
-
-const closeModal = () => {
-  showModal.value = false; editingId.value = null;
-  currentPriceHint.value = 0; presetSearchQuery.value = '';
-};
-
-const getLivePrice = async (symbol, type) => {
-  if (!symbol || !['TW', 'US', 'CRYPTO'].includes(type)) return;
-  isFetchingPrice.value = true;
-  let q = symbol.toUpperCase().trim();
-  if (type === 'TW' && !q.includes('.TW')) q += '.TW';
-  if (type === 'CRYPTO' && !q.includes('-USD')) q += '-USD';
-  try {
-    const res = await axios.get(`/api/get-price?symbol=${q}`);
-    if (res.data?.price) {
-      currentPriceHint.value = Number(res.data.price);
-      if (!editingId.value) form.value.price = Number(res.data.price);
-      if (!form.value.name) form.value.name = res.data.name || q.split('.')[0];
-    } else { currentPriceHint.value = 0; }
-  } catch(e) { currentPriceHint.value = 0; } finally { isFetchingPrice.value = false; }
-};
-
-watch(() => form.value.symbol, (val) => { if (val && val.length >= 2) { const timer = setTimeout(() => getLivePrice(val, form.value.type), 800); return () => clearTimeout(timer); } });
-
-const applyPreset = async (p) => { form.value.name = p.n; form.value.symbol = p.s; showPresetMenu.value = false; presetSearchQuery.value = ''; await getLivePrice(p.s, form.value.type); };
-
 const syncToCloud = async () => { if (user.value && autoSync.value) { await setDoc(doc(fdb, "userAssets", user.value.uid), { assets: JSON.parse(JSON.stringify(assets.value)) }); } };
-
-// --- 5. 圖表邏輯 (補回金額排序與點擊背景重置) ---
-const getCoord = (p) => [Math.cos(2 * Math.PI * (p - 0.25)), Math.sin(2 * Math.PI * (p - 0.25))];
-const getSlices = (data) => {
-  if (!data || data.length === 0) return [];
-  const sorted = [...data].sort((a, b) => Math.abs(b.val) - Math.abs(a.val));
-  const valid = sorted.filter(d => Math.abs(d.val) > 0);
-  const total = valid.reduce((s, i) => s + Math.abs(i.val), 0) || 1;
-  let curr = 0;
-  const colors = ['#06B6D4', '#6366F1', '#F59E0B', '#F43F5E', '#10B981', '#EC4899', '#8B5CF6'];
-  return valid.map((item, idx) => {
-    const p = Math.abs(item.val) / total;
-    const s = { ...item, p, start: curr, color: colors[idx % colors.length] };
-    curr += p; return s;
-  });
-};
-const chartData1 = computed(() => {
-  const g = assets.value.reduce((acc, i) => { acc[i.type] = (acc[i.type] || 0) + Math.abs(getAssetValues(i).twd); return acc; }, {});
-  return getSlices(Object.keys(g).map(k => ({ label: t.value.types[k], val: g[k] })));
-});
-const chartData2 = computed(() => getSlices(assets.value.map(i => ({ label: i.name, val: Math.abs(getAssetValues(i).twd) }))));
 
 onMounted(async () => {
   assets.value = await db.assets.toArray();
@@ -283,12 +326,14 @@ onMounted(async () => {
   onAuthStateChanged(auth, async (u) => { 
     user.value = u; 
     if (u) {
-      const snap = await getDoc(doc(fdb, "userAssets", u.uid));
-      if (snap.exists()) { await db.assets.clear(); await db.assets.bulkAdd(snap.data().assets); assets.value = await db.assets.toArray(); initSortable(); }
+      const snap = await getDoc(doc(fdb, "userAssets", u.uid)).catch(() => null);
+      if (snap?.exists()) { await db.assets.clear(); await db.assets.bulkAdd(snap.data().assets); assets.value = await db.assets.toArray(); initSortable(); }
     } 
   });
   fetchAllPrices(true);
 });
+
+const toggleAllGroups = () => { expandedGroups.value = expandedGroups.value.length > 0 ? [] : ['TW', 'US', 'CRYPTO', 'CASH', 'LIABILITY']; };
 </script>
 
 <template>
@@ -311,7 +356,7 @@ onMounted(async () => {
                 <button @click.stop="signOut(auth); user=null; showLogoutConfirm=false;" class="text-red-500 text-[10px] font-black p-2 w-full active:bg-white/5 rounded-lg flex items-center gap-2 justify-center"><LogOut :size="12" /> {{ t.logout }}</button>
               </div>
             </div>
-            <button v-else @click="signInWithPopup(auth, googleProvider)" class="bg-white/5 border border-white/10 text-white px-3 py-1.5 rounded-xl font-black text-[10px] uppercase flex items-center gap-2 active:scale-95">
+            <button v-else @click="signInWithPopup(auth, googleProvider)" class="bg-white/5 border border-white/10 text-white px-3 py-1.5 rounded-xl font-black text-[10px] uppercase flex items-center gap-2 active:scale-95 transition-all">
               <svg class="w-3.5 h-3.5" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.66l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 6.31l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>
               {{ t.login }}
             </button>
@@ -339,7 +384,7 @@ onMounted(async () => {
         </section>
 
         <div class="flex justify-end mb-4">
-          <button @click="toggleAllGroups" class="flex items-center gap-1.5 px-3 py-1.5 bg-white/5 border border-white/10 rounded-full text-[8px] font-black uppercase text-gray-500 active:bg-white/10 transition-all">
+          <button @click="toggleAllGroups()" class="flex items-center gap-1.5 px-3 py-1.5 bg-white/5 border border-white/10 rounded-full text-[8px] font-black uppercase text-gray-500 active:bg-white/10 transition-all">
             <Layers :size="10" />{{ expandedGroups.length > 0 ? t.collapseAll : t.expandAll }}
           </button>
         </div>
@@ -349,19 +394,16 @@ onMounted(async () => {
             <div @click="expandedGroups.includes(group.type) ? expandedGroups = expandedGroups.filter(g => g !== group.type) : expandedGroups.push(group.type)" class="flex justify-between items-center py-1 cursor-pointer">
               <div class="flex items-center gap-2.5">
                 <div class="w-1 h-5 rounded-full" :class="group.type==='TW'?'bg-emerald-400':group.type==='US'?'bg-blue-400':group.type==='CRYPTO'?'bg-orange-400':group.type==='CASH'?'bg-cyan-400':'bg-red-400'"></div>
-                <span class="text-[14px] font-bold text-gray-400 uppercase tracking-widest">{{ t.types[group.type] }}</span>
+                <span class="text-[14px] font-bold text-gray-400 uppercase tracking-widest">{{ group.label }}</span>
               </div>
-              <div class="flex items-center gap-3">
-                <span class="text-[16px] font-black text-gray-200">{{ formatValue(Math.abs(group.sum)) }}</span>
-                <ChevronRight :size="14" class="text-gray-800 transition-transform" :class="{ 'rotate-90': expandedGroups.includes(group.type) }" />
-              </div>
+              <ChevronRight :size="14" class="text-gray-800 transition-transform" :class="{ 'rotate-90': expandedGroups.includes(group.type) }" />
             </div>
             
             <div v-if="expandedGroups.includes(group.type)" :data-type="group.type" class="group-draggable-list mt-3 space-y-3 min-h-[5px]">
               <div v-for="item in group.list" :key="item.id" :data-id="item.id" class="asset-item-row relative group">
                 <div v-if="swipedId === item.id" class="absolute inset-0 flex justify-end items-center px-8 z-0"><Trash2 :size="18" class="text-red-600" /></div>
                 
-                <div @click="editingId=item.id; form={...item}; showModal=true"
+                <div @click="openEditModal(item)"
                      @touchstart="touchX = $event.touches[0].clientX" 
                      @touchmove="swipedId = (touchX - $event.touches[0].clientX > 60) ? item.id : (touchX - $event.touches[0].clientX < -30 ? null : swipedId)"
                      class="relative z-10 px-5 py-4 bg-[#0e0e0e] border border-white/[0.04] rounded-[1.2rem] flex justify-between items-center transition-all active:bg-cyan-500/5"
@@ -373,9 +415,9 @@ onMounted(async () => {
                       <div class="flex flex-col">
                         <div class="flex items-center gap-2 text-[10px] font-bold uppercase">
                           <span class="bg-cyan-900/20 text-cyan-400/80 px-1.5 py-0.5 rounded font-mono tracking-tighter">{{ item.symbol || item.currency || 'TWD' }}</span>
-                          <span class="text-gray-600">{{ item.amount }} {{ (['TW','US'].includes(item.type)) ? t.unitShares : (item.type==='CRYPTO' ? t.unitQty : '') }}</span>
+                          <span class="text-gray-600">{{ item.amount }} {{ (['TW','US'].includes(item.type)) ? t.unitShares : (item.type==='CRYPTO' ? t.unitQty : t.unitCash) }}</span>
                         </div>
-                        <p v-if="!['CASH','LIABILITY'].includes(item.type)" class="text-[9px] text-cyan-500/60 font-bold mt-0.5">{{ t.curPrice }}：{{ formatValue(item.price, 2, true) }}</p>
+                        <p v-if="!['CASH','LIABILITY'].includes(item.type)" class="text-[9px] text-cyan-400/80 font-bold mt-0.5">{{ t.curPrice }}：{{ formatValue(item.price, 2, true) }}</p>
                       </div>
                     </div>
                   </div>
@@ -421,7 +463,7 @@ onMounted(async () => {
 
       <div v-else-if="viewMode === 'settings'" class="px-5 py-8 space-y-6 text-left animate-in fade-in">
         <h2 class="text-2xl font-black uppercase tracking-tighter px-2">{{ t.settings }}</h2>
-        <div class="bg-[#0e0e0e] rounded-[2rem] border border-white/5 shadow-2xl">
+        <div class="bg-[#0e0e0e] rounded-[2rem] border border-white/5 overflow-hidden shadow-2xl">
           <div @click="autoSync = !autoSync" class="p-6 flex justify-between items-center border-b border-white/5 cursor-pointer active:bg-white/5 transition-all">
             <div class="flex flex-col"><span class="text-[14px] font-bold">{{ t.autoSyncTitle }}</span><span class="text-[10px] text-gray-500 uppercase font-black">{{ autoSync ? t.syncOn : t.syncOff }}</span></div>
             <div class="w-10 h-5 rounded-full relative transition-all" :class="autoSync ? 'bg-cyan-500' : 'bg-gray-800'"><div class="absolute top-1 w-3 h-3 bg-white rounded-full transition-all" :style="{ left: autoSync ? '24px' : '4px' }"></div></div>
@@ -438,7 +480,7 @@ onMounted(async () => {
     <nav class="fixed bottom-0 left-0 right-0 pb-10 pt-4 px-10 flex justify-center z-[100] pointer-events-auto">
       <div class="bg-[#121212]/95 backdrop-blur-3xl px-10 py-3 rounded-full border border-white/10 shadow-2xl flex items-center gap-16">
         <button @click="viewMode='list'; tooltip=null;" :class="viewMode === 'list' ? 'text-cyan-400' : 'text-gray-700'"><LayoutDashboard :size="22" /></button>
-        <button @click="editingId=null; form={name:'', symbol:'', type:'TW', amount:0, price:1, currency:'TWD'}; showModal=true" class="bg-cyan-500 text-black w-12 h-12 rounded-full flex items-center justify-center -mt-12 border-[5px] border-[#050505] active:scale-90 shadow-xl transition-all shadow-cyan-500/20"><Plus :size="24" stroke-width="3.5" /></button>
+        <button @click="editingId=null; form={name:'', symbol:'', type:'TW', amount:0, price:null, currency:'TWD'}; showModal=true" class="bg-cyan-500 text-black w-12 h-12 rounded-full flex items-center justify-center -mt-12 border-[5px] border-[#050505] active:scale-90 shadow-xl transition-all shadow-cyan-500/20"><Plus :size="24" stroke-width="3.5" /></button>
         <button @click="viewMode='charts'; tooltip=null;" :class="viewMode === 'charts' ? 'text-cyan-400' : 'text-gray-700'"><PieChart :size="22" /></button>
       </div>
     </nav>
@@ -451,10 +493,10 @@ onMounted(async () => {
         </div>
         <div class="space-y-5 text-left">
           <div class="flex bg-black p-1 rounded-2xl gap-1 border border-white/5 overflow-x-auto">
-            <button v-for="tp in ['TW','US','CRYPTO','CASH','LIABILITY']" :key="tp" @click="form.type=tp; form.currency='TWD'; form.symbol='';" :class="form.type===tp ? 'bg-white text-black' : 'text-gray-700'" class="flex-1 py-3 px-2 rounded-xl font-black text-[9px] uppercase shrink-0">{{ t.types[tp] }}</button>
+            <button v-for="tp in ['TW','US','CRYPTO','CASH','LIABILITY']" :key="tp" @click="form.type=tp; form.currency='TWD'; form.symbol='';" :class="form.type===tp ? 'bg-white text-black' : 'text-gray-700'" class="flex-1 py-3 px-2 rounded-xl font-black text-[9px] uppercase transition-all shrink-0">{{ t.types[tp] }}</button>
           </div>
           
-          <div v-if="['TW','US','CRYPTO'].includes(form.type)" class="relative z-[2002]">
+          <div v-if="presets[form.type]" class="relative z-[2002]">
             <div class="relative">
               <input v-model="presetSearchQuery" @focus="showPresetMenu = true" :placeholder="t.selectPreset" class="w-full bg-white/5 p-4 pl-11 rounded-2xl border border-white/10 outline-none text-sm font-bold text-white focus:border-cyan-500/40">
               <Search :size="16" class="absolute left-4 top-4 text-gray-500" />
@@ -470,15 +512,15 @@ onMounted(async () => {
           <div class="space-y-4">
             <div v-if="!['CASH','LIABILITY'].includes(form.type)">
                 <p class="text-[9px] font-black text-gray-600 ml-2 uppercase tracking-widest">{{ t.labelSymbol }}</p>
-                <input v-model="form.symbol" placeholder="e.g. 2330 / NVDA" class="w-full bg-white/5 p-4 rounded-2xl border border-white/10 outline-none uppercase font-mono text-sm focus:border-cyan-500/50">
+                <input v-model="form.symbol" @blur="getLivePrice" placeholder="代號" class="w-full bg-white/5 p-4 rounded-2xl border border-white/10 outline-none uppercase font-mono text-sm focus:border-cyan-500/50">
             </div>
+            <div><p class="text-[9px] font-black text-gray-600 ml-2 mb-1 uppercase">{{ t.labelName }}</p><input v-model="form.name" class="w-full bg-white/5 p-4 rounded-2xl border border-white/10 outline-none text-sm font-bold focus:border-cyan-500/30"></div>
             <div v-if="['CASH','LIABILITY'].includes(form.type)" class="flex bg-black p-1 rounded-2xl gap-1 border border-white/5">
               <button v-for="curr in ['TWD','USD']" :key="curr" @click="form.currency=curr" :class="form.currency===curr ? 'bg-gray-700 text-white' : 'text-gray-500'" class="flex-1 py-2.5 rounded-xl font-black text-[10px] transition-all">{{ curr }}</button>
             </div>
-            <div><p class="text-[9px] font-black text-gray-600 ml-2 mb-1 uppercase">{{ t.labelName }}</p><input v-model="form.name" class="w-full bg-white/5 p-4 rounded-2xl border border-white/10 outline-none text-sm font-bold focus:border-cyan-500/30"></div>
             <div class="grid grid-cols-2 gap-4">
                 <div :class="['CASH','LIABILITY'].includes(form.type)?'col-span-2':''">
-                  <p class="text-[9px] font-black text-gray-600 ml-2 mb-1 uppercase">{{ ['CASH','LIABILITY'].includes(form.type)?t.labelPrice: (form.type==='CRYPTO' ? t.labelQty : t.labelAmount) }}</p>
+                  <p class="text-[9px] font-black text-gray-600 ml-2 mb-1 uppercase">{{ (['TW','US'].includes(form.type)) ? t.labelAmount : (form.type==='CRYPTO' ? t.labelQty : t.unitCash) }}</p>
                   <input v-model.number="form.amount" type="number" class="w-full bg-white/5 p-4 rounded-2xl border border-white/10 outline-none text-sm font-bold focus:border-cyan-500/50">
                 </div>
                 <div v-if="!['CASH','LIABILITY'].includes(form.type)">
@@ -498,7 +540,7 @@ onMounted(async () => {
             </div>
           </div>
           <div class="flex gap-4 pt-4">
-              <button @click="form = { name: '', symbol: '', type: form.type, amount: 0, price: 1, currency: 'TWD' }; presetSearchQuery='';" class="w-1/3 py-5 bg-white/5 text-gray-500 rounded-2xl font-black border border-white/10 uppercase">{{ t.clear }}</button>
+              <button @click="form = { name: '', symbol: '', type: form.type, amount: 0, price: null, currency: 'TWD' }; presetSearchQuery='';" class="w-1/3 py-5 bg-white/5 text-gray-500 rounded-2xl font-black border border-white/10 uppercase transition-all flex items-center justify-center gap-2 active:bg-white/10"><Eraser :size="16" /><span>{{ t.clear }}</span></button>
               <button @click="saveAsset" class="flex-1 py-5 bg-cyan-500 text-black rounded-2xl font-black uppercase shadow-xl active:scale-95 transition-all shadow-cyan-500/20">{{ t.save }}</button>
           </div>
         </div>
