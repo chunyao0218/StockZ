@@ -7,7 +7,7 @@ import {
   onAuthStateChanged, 
   signOut 
 } from "firebase/auth";
-import { getFirestore, doc, setDoc, getDoc } from "firebase/firestore";
+import { getFirestore, doc, setDoc, getDoc, deleteDoc } from "firebase/firestore";
 
 const firebaseConfig = {
   // 透過 import.meta.env 讀取 .env 檔案中的變數
@@ -33,5 +33,6 @@ export {
   signOut, 
   doc, 
   setDoc, 
-  getDoc 
+  getDoc,
+  deleteDoc
 };
