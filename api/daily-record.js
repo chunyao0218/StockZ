@@ -1,74 +1,182 @@
 import admin from 'firebase-admin';
 import axios from 'axios';
 
-// 初始化 Firebase Admin (防止重複初始化)
 if (!admin.apps.length) {
   admin.initializeApp({
     credential: admin.credential.cert({
       projectId: process.env.FIREBASE_PROJECT_ID,
       clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-      // Vercel 環境變數會把換行符號轉譯，這裡需將其還原
       privateKey: process.env.FIREBASE_PRIVATE_KEY ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n') : undefined,
     })
   });
 }
 
 const db = admin.firestore();
+const YAHOO_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+};
+
+const getTaipeiDateString = () => {
+  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
+
+const getUsdToTwdRate = async () => {
+  try {
+    const yahooRes = await axios.get('https://query1.finance.yahoo.com/v8/finance/chart/USDTWD=X', { headers: YAHOO_HEADERS });
+    const yahooRate = yahooRes?.data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+    if (yahooRate > 0) return Number(yahooRate);
+  } catch (error) {
+    console.log('Yahoo FX fetch failed:', error.message);
+  }
+
+  try {
+    const fallbackRes = await axios.get('https://open.er-api.com/v6/latest/USD');
+    const fallbackRate = fallbackRes?.data?.rates?.TWD;
+    if (fallbackRate > 0) return Number(fallbackRate);
+  } catch (error) {
+    console.log('Fallback FX fetch failed:', error.message);
+  }
+
+  return 32.5;
+};
+
+const fetchYahooPrice = async (symbol) => {
+  const res = await axios.get(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`, {
+    headers: YAHOO_HEADERS
+  }).catch(() => null);
+
+  const price = res?.data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+  return price > 0 ? Number(price) : null;
+};
+
+const getLatestAssetPrice = async (asset) => {
+  if (!['TW', 'US', 'CRYPTO'].includes(asset.type) || !asset.symbol) return null;
+
+  const rawSymbol = String(asset.symbol).toUpperCase().trim();
+  if (!rawSymbol) return null;
+
+  if (asset.type === 'TW') {
+    const pureCode = rawSymbol.split('.')[0];
+    return await fetchYahooPrice(`${pureCode}.TW`) || await fetchYahooPrice(`${pureCode}.TWO`);
+  }
+
+  if (asset.type === 'CRYPTO') {
+    return fetchYahooPrice(rawSymbol.includes('-USD') ? rawSymbol : `${rawSymbol}-USD`);
+  }
+
+  return fetchYahooPrice(rawSymbol);
+};
+
+const refreshAssetPrices = async (assets) => {
+  const refreshed = [];
+
+  for (const asset of assets) {
+    const latestPrice = await getLatestAssetPrice(asset);
+    refreshed.push(latestPrice ? { ...asset, price: latestPrice } : asset);
+  }
+
+  return refreshed;
+};
+
+const normalizeAssetForStorage = (item) => {
+  const amount = Number(item?.amount) || 0;
+  return {
+    ...item,
+    amount: item?.type === 'LIABILITY' ? -Math.abs(amount) : amount,
+    price: ['CASH', 'LIABILITY'].includes(item?.type) ? 1 : (Number(item?.price) || 0)
+  };
+};
+
+const calculateAssetValueTwd = (item, usdToTwd) => {
+  const amount = Number(item.amount) || 0;
+  const price = Number(item.price) || 0;
+  const isUsd = item.currency === 'USD' || item.type === 'US' || item.type === 'CRYPTO';
+  const amountForValue = item.type === 'LIABILITY' ? Math.abs(amount) : amount;
+
+  const value = ['CASH', 'LIABILITY'].includes(item.type)
+    ? (isUsd ? amountForValue * usdToTwd : amountForValue)
+    : (isUsd ? amountForValue * price * usdToTwd : amountForValue * price);
+
+  return item.type === 'LIABILITY' ? -Math.abs(value) : value;
+};
+
+const calculateTotalsTwd = (assets, usdToTwd) => {
+  return assets.reduce((totals, item) => {
+    const value = calculateAssetValueTwd(item, usdToTwd);
+    if (item.type === 'LIABILITY') {
+      totals.liabilities += Math.abs(value);
+    } else {
+      totals.assets += Math.max(value, 0);
+    }
+    totals.netWorth = totals.assets - totals.liabilities;
+    return totals;
+  }, { assets: 0, liabilities: 0, netWorth: 0 });
+};
+
+const upsertHistory = (history, date, totals) => {
+  const safeHistory = Array.isArray(history) ? [...history] : [];
+  const existingIdx = safeHistory.findIndex((item) => item.date === date);
+  const payload = {
+    netWorth: totals.netWorth,
+    assets: totals.assets,
+    liabilities: totals.liabilities
+  };
+
+  if (existingIdx !== -1) {
+    safeHistory[existingIdx] = { ...safeHistory[existingIdx], ...payload };
+    return safeHistory;
+  }
+
+  const maxId = safeHistory.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0);
+  safeHistory.push({ id: maxId + 1, date, ...payload });
+  return safeHistory;
+};
 
 export default async function handler(req, res) {
-  // 1. 安全機制：驗證是否為 Vercel Cron 發送的請求
   if (req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 
   try {
-    // 2. 取得最新匯率
-    let rate = 32.5;
-    try {
-      const fallbackRes = await axios.get(`https://open.er-api.com/v6/latest/USD`);
-      if (fallbackRes?.data?.rates?.TWD) rate = Number(fallbackRes.data.rates.TWD);
-    } catch (e) {
-      console.log('匯率獲取失敗，使用預設值');
+    const todayStr = getTaipeiDateString();
+    const usdToTwd = await getUsdToTwdRate();
+    const snapshot = await db.collection('userAssets').get();
+
+    if (snapshot.empty) {
+      return res.status(200).json({ message: 'No users found.' });
     }
 
-    // 3. 取得當前台灣時間的 YYYY-MM-DD
-    const now = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Taipei" }));
-    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-
-    // 4. 抓取所有使用者的雲端資產
-    const snapshot = await db.collection("userAssets").get();
-    if (snapshot.empty) return res.status(200).json({ message: "No users found." });
-
     const batch = db.batch();
+    let updatedUsers = 0;
 
-    snapshot.forEach((doc) => {
-      const data = doc.data();
-      const assets = data.assets || [];
-      let history = data.history || [];
-      if (assets.length === 0) return;
+    for (const userDoc of snapshot.docs) {
+      const data = userDoc.data();
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      if (assets.length === 0) continue;
 
-      // 5. 計算總淨資產
-      let totalTWD = 0;
-      assets.forEach((item) => {
-        const amt = Number(item.amount) || 0;
-        const price = Number(item.price) || 0;
-        const isUsd = item.currency === "USD" || item.type === "US" || item.type === "CRYPTO";
-        const sign = item.type === "LIABILITY" ? -1 : 1;
-        let twdValue = ["CASH", "LIABILITY"].includes(item.type) ? (isUsd ? amt * rate : amt) : (isUsd ? amt * price * rate : amt * price);
-        totalTWD += twdValue * sign;
+      const refreshedAssets = (await refreshAssetPrices(assets)).map(normalizeAssetForStorage);
+      const totals = calculateTotalsTwd(refreshedAssets, usdToTwd);
+      const history = upsertHistory(data.history, todayStr, totals);
+
+      batch.update(userDoc.ref, {
+        assets: refreshedAssets,
+        history
       });
+      updatedUsers += 1;
+    }
 
-      // 6. 寫入今天的歷史紀錄
-      const existingIdx = history.findIndex((h) => h.date === todayStr);
-      if (existingIdx !== -1) history[existingIdx].netWorth = totalTWD;
-      else history.push({ date: todayStr, netWorth: totalTWD });
-      batch.update(doc.ref, { history });
+    if (updatedUsers > 0) {
+      await batch.commit();
+    }
+
+    return res.status(200).json({
+      message: `Successfully recorded net worth for ${todayStr}`,
+      updatedUsers,
+      usdToTwd
     });
-
-    await batch.commit();
-    res.status(200).json({ message: `Successfully recorded net worth for ${todayStr}` });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ error: error.message });
+    return res.status(500).json({ error: error.message });
   }
 }
